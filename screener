@@ -1,0 +1,132 @@
+"""
+Screener de candidatos para la estrategia Catalyst + RVOL + VWAP.
+
+A diferencia de una lista fija de tokens, este script escanea TODO el universo USDT de Binance
+en el momento que lo corres y rankea los que cumplen los filtros de la estrategia:
+    - catalyst proxy: % de cambio en 24h por encima de un umbral
+    - liquidez minima: volumen en USDT en 24h
+    - RVOL aproximado: volumen de la ultima hora vs promedio de las ultimas 24h
+    - spread bid/ask dentro de un maximo aceptable
+
+Uso:
+    pip install python-binance
+    python screener.py
+
+No requiere API keys (usa solo endpoints publicos de datos de mercado).
+Esto es una herramienta de filtrado, no una recomendacion de inversion: los resultados cambian
+constantemente y deben validarse manualmente antes de operar.
+"""
+
+from binance.client import Client
+
+MIN_24H_CHANGE_PCT = 8.0       # proxy de catalyst
+MIN_24H_VOLUME_USDT = 5_000_000  # liquidez minima para evitar slippage extremo
+MAX_SPREAD_PCT = 0.5
+TOP_N = 5
+
+QUOTE_ASSET = "USDT"
+EXCLUDE_SUBSTRINGS = ["UP", "DOWN", "BULL", "BEAR"]  # tokens apalancados, no aplican a esta estrategia
+
+
+def get_candidates(client: Client):
+    tickers = client.get_ticker()  # 24h stats de todos los simbolos
+    candidates = []
+
+    for t in tickers:
+        symbol = t["symbol"]
+        if not symbol.endswith(QUOTE_ASSET):
+            continue
+        if any(sub in symbol for sub in EXCLUDE_SUBSTRINGS):
+            continue
+
+        change_pct = float(t["priceChangePercent"])
+        quote_volume = float(t["quoteVolume"])
+
+        if change_pct < MIN_24H_CHANGE_PCT:
+            continue
+        if quote_volume < MIN_24H_VOLUME_USDT:
+            continue
+
+        candidates.append({
+            "symbol": symbol,
+            "change_24h_pct": change_pct,
+            "volume_24h_usdt": quote_volume,
+            "last_price": float(t["lastPrice"]),
+        })
+
+    return candidates
+
+
+def enrich_with_spread(client: Client, candidates):
+    enriched = []
+    for c in candidates:
+        try:
+            book = client.get_order_book(symbol=c["symbol"], limit=5)
+            if not book["bids"] or not book["asks"]:
+                continue
+            best_bid = float(book["bids"][0][0])
+            best_ask = float(book["asks"][0][0])
+            mid = (best_bid + best_ask) / 2
+            spread_pct = (best_ask - best_bid) / mid * 100 if mid else None
+        except Exception:
+            continue
+
+        if spread_pct is None or spread_pct > MAX_SPREAD_PCT:
+            continue
+
+        c["spread_pct"] = spread_pct
+        enriched.append(c)
+    return enriched
+
+
+def enrich_with_rvol(client: Client, candidates):
+    """RVOL aproximado: volumen de la ultima hora (60 velas de 1m) vs promedio horario de las ultimas 24h."""
+    enriched = []
+    for c in candidates:
+        try:
+            klines_24h = client.get_klines(symbol=c["symbol"], interval="1h", limit=24)
+            klines_1h = client.get_klines(symbol=c["symbol"], interval="1m", limit=60)
+        except Exception:
+            continue
+
+        if not klines_24h or not klines_1h:
+            continue
+
+        avg_hourly_vol = sum(float(k[5]) for k in klines_24h) / len(klines_24h)
+        last_hour_vol = sum(float(k[5]) for k in klines_1h)
+
+        rvol = last_hour_vol / avg_hourly_vol if avg_hourly_vol > 0 else 0
+        c["rvol"] = rvol
+        enriched.append(c)
+    return enriched
+
+
+def main():
+    client = Client("", "")  # endpoints publicos, no requieren claves
+
+    print("Escaneando universo USDT de Binance...")
+    candidates = get_candidates(client)
+    print(f"  {len(candidates)} candidatos pasan catalyst (>={MIN_24H_CHANGE_PCT}%) y liquidez minima")
+
+    candidates = enrich_with_spread(client, candidates)
+    print(f"  {len(candidates)} candidatos pasan spread (<={MAX_SPREAD_PCT}%)")
+
+    candidates = enrich_with_rvol(client, candidates)
+    print(f"  {len(candidates)} candidatos con RVOL calculado")
+
+    candidates.sort(key=lambda c: c["rvol"], reverse=True)
+    top = candidates[:TOP_N]
+
+    print("\nTop candidatos para la estrategia (en este momento):")
+    print(f"{'Symbol':12s} {'%24h':>8s} {'RVOL':>8s} {'Spread%':>9s} {'Vol24h USDT':>15s} {'Precio':>12s}")
+    for c in top:
+        print(f"{c['symbol']:12s} {c['change_24h_pct']:>7.1f}% {c['rvol']:>7.2f}x "
+              f"{c['spread_pct']:>8.2f}% {c['volume_24h_usdt']:>15,.0f} {c['last_price']:>12.6f}")
+
+    if not top:
+        print("Ningun token cumple todos los filtros en este momento. Es normal: la estrategia es selectiva")
+        print("por diseño. Prueba bajando MIN_24H_CHANGE_PCT o corriendo de nuevo mas tarde.")
+
+
+if __name__ == "__main__":
+    main()
